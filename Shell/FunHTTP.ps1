@@ -20,7 +20,8 @@ function Mostrar-Menu {
     Write-Host "|  3. Instalar Nginx para Windows                  |" -ForegroundColor White
     Write-Host "|  4. Verificar estado de servicios                |" -ForegroundColor White
     Write-Host "|  5. Ejecutar pruebas HTTP (curl)                 |" -ForegroundColor White
-    Write-Host "|  6. Salir                                        |" -ForegroundColor White
+    Write-Host "|  6. Reasignar puerto de un servicio              |" -ForegroundColor White
+    Write-Host "|  7. Salir                                        |" -ForegroundColor White
     Write-Host "+==================================================+" -ForegroundColor Cyan
 }
 
@@ -30,27 +31,86 @@ function Mostrar-Menu {
 function Verificar-Todos-Win {
     Write-Host "`n==== Estado de Servicios HTTP ====" -ForegroundColor Cyan
 
-    $Servicios = @(
-        @{ Nombre = "W3SVC";     Display = "IIS"    },
-        @{ Nombre = "Apache2.4"; Display = "Apache" },
-        @{ Nombre = "nginx";     Display = "Nginx"  }
-    )
+    $TodasLasConexiones = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue
+    # ---- ISS ----
+    $SvcIIS = Get-Service -Name "W3SVC" -ErrorAction SilentlyContinue
+    if ($SvcIIS -and $SvcIIS.Status -eq "Running") {
+        $PuertoIIS = $null
+        try {
+            Import-Module WebAdministration -ErrorAction SilentlyContinue
+            $Binding = Get-WebBinding -Name "Default Web Site" -Protocol "http" `
+                -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($Binding) {
+                $PuertoIIS = ($Binding.bindingInformation -split ":")[1]
+            }
+        } catch {}
 
-    foreach ($S in $Servicios) {
-        $Svc = Get-Service -Name $S.Nombre -ErrorAction SilentlyContinue
-        if ($Svc -and $Svc.Status -eq "Running") {
-            # Obtener puerto activo del servicio
-            $Puerto = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-                Where-Object { $_.OwningProcess -in (
-                    Get-Process | Where-Object { $_.Name -match $S.Nombre.Split(".")[0] } |
-                    Select-Object -ExpandProperty Id) } |
+        if (-not $PuertoIIS) {
+            $PuertoIIS = $TodasLasConexiones |
+                Where-Object { $_.OwningProcess -eq 4 } |
+                Where-Object { $_.LocalPort -notin @(135, 445, 139, 443, 5985, 5986, 47001) } |
                 Select-Object -ExpandProperty LocalPort -First 1
-
-            $PuertoStr = if ($Puerto) { "Puerto: $Puerto" } else { "Puerto: N/D" }
-            Write-Host "[ACTIVO]   $($S.Display) - $PuertoStr" -ForegroundColor Green
-        } else {
-            Write-Host "[INACTIVO] $($S.Display)" -ForegroundColor Red
         }
+
+        $PuertoStr = if ($PuertoIIS) { "Puerto: $PuertoIIS" } else { "Puerto: N/D" }
+        Write-Host "[ACTIVO]   IIS    - $PuertoStr" -ForegroundColor Green
+    } else {
+        Write-Host "[INACTIVO] IIS" -ForegroundColor Red
+    }
+
+    # ---- Apache ----
+    $SvcApache = Get-Service -Name "Apache2.4" -ErrorAction SilentlyContinue
+    $ProcApache = Get-Process -Name "httpd" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+    if (($SvcApache -and $SvcApache.Status -eq "Running") -or $ProcApache) {
+        $PuertoApache = $null
+
+        if ($ProcApache) {
+            $PuertoApache = $TodasLasConexiones |
+                Where-Object { $_.OwningProcess -eq $ProcApache.Id } |
+                Select-Object -ExpandProperty LocalPort -First 1
+        }
+
+        if (-not $PuertoApache) {
+            $ApacheConf = Get-ChildItem -Path @("C:", "$env:ProgramFiles", "$env:ProgramW6432") `
+                -Filter "httpd.conf" -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+            if ($ApacheConf) {
+                $LineaListen = Get-Content $ApacheConf -Encoding UTF8 |
+                    Where-Object { $_ -match "^\s*Listen\s+\d+" } | Select-Object -First 1
+                if ($LineaListen -match "Listen\s+(\d+)") { $PuertoApache = $Matches[1] }
+            }
+        }
+
+        $PuertoStr = if ($PuertoApache) { "Puerto: $PuertoApache" } else { "Puerto: N/D" }
+        Write-Host "[ACTIVO]   Apache - $PuertoStr" -ForegroundColor Green
+    } else {
+        Write-Host "[INACTIVO] Apache" -ForegroundColor Red
+    }
+
+    # ---- Nginx ----
+    $ProcNginx = Get-Process -Name "nginx" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+    if ($ProcNginx) {
+        $PuertoNginx = $TodasLasConexiones |
+            Where-Object { $_.OwningProcess -eq $ProcNginx.Id } |
+            Select-Object -ExpandProperty LocalPort -First 1
+
+        if (-not $PuertoNginx) {
+            $NginxConf = Get-ChildItem -Path @("C:\tools", "C:\nginx", "$env:ProgramFiles") `
+                -Filter "nginx.conf" -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+            if ($NginxConf) {
+                $LineaListen = Get-Content $NginxConf -Encoding UTF8 |
+                    Where-Object { $_ -match "^\s*listen\s+\d+;" } | Select-Object -First 1
+                if ($LineaListen -match "listen\s+(\d+)") { $PuertoNginx = $Matches[1] }
+            }
+        }
+
+        $PuertoStr = if ($PuertoNginx) { "Puerto: $PuertoNginx" } else { "Puerto: N/D" }
+        Write-Host "[ACTIVO]   Nginx  - $PuertoStr" -ForegroundColor Green
+    } else {
+        Write-Host "[INACTIVO] Nginx" -ForegroundColor Red
     }
 }
 
@@ -94,8 +154,6 @@ function Validar-Input {
         return $false
     }
 
-    # FIX: comillas simples dentro de bloque de comillas dobles causaban error de sintaxis
-    # Se usa una expresion regular compatible con PS
     if ($Valor -match '[;&|<>]') {
         Write-Err "El campo '$Nombre' contiene caracteres no permitidos."
         return $false
@@ -119,7 +177,6 @@ function Validar-Puerto {
         return $false
     }
 
-    # FIX: Test-NetConnection es lento; se usa Get-NetTCPConnection que es instantaneo
     $EnUso = Get-NetTCPConnection -LocalPort $Puerto -State Listen -ErrorAction SilentlyContinue
     if ($EnUso) {
         Write-Err "Puerto $Puerto ya esta en uso."
@@ -135,7 +192,6 @@ function Solicitar-Puerto {
         $PuertoStr = Read-Host "Ingresa el puerto de escucha (ej. 80, 8080, 8888)"
         if (-not (Validar-Input -Valor $PuertoStr -Nombre "puerto")) { continue }
 
-        # FIX: casteo seguro con TryParse en lugar de -as [int] que puede devolver 0
         [int]$Puerto = 0
         if (-not [int]::TryParse($PuertoStr, [ref]$Puerto)) {
             Write-Err "El puerto debe ser un numero entero."
@@ -196,37 +252,28 @@ function Asegurar-Chocolatey {
 function Obtener-Versiones-Apache-Win {
     Write-Info "Consultando versiones disponibles de Apache (Windows)..."
 
-    Asegurar-Chocolatey
-
     try {
-        # FIX: usar cmd /c para aislar el output de choco del pipeline de PS
-        # y filtrar estrictamente lineas que empiecen con "apache-httpd <version>"
-        # --limit-output/-r hace que choco devuelva solo "paquete|version" sin mensajes
-        $RawOutput = cmd /c "choco search apache-httpd --all --limit-output 2>nul"
-        $RawList = $RawOutput |
-            Where-Object { $_ -match "^apache-httpd\|\d+\.\d+\.\d+" } |
-            ForEach-Object { ($_ -split "\|")[1] } |
+        $Uri = "https://community.chocolatey.org/api/v2/FindPackagesById()?id='apache-httpd'&`$orderby=Version%20desc&`$top=8"
+        $Resp = Invoke-RestMethod -Uri $Uri -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+
+        $Versiones = @($Resp.entry |
+            ForEach-Object { $_.properties.Version } |
             Where-Object { $_ -match "^\d+\.\d+\.\d+" } |
-            Select-Object -First 6
+            Select-Object -Unique -First 6)
 
-        if (-not $RawList -or @($RawList).Count -eq 0) {
-            throw "Sin resultados de Chocolatey"
-        }
-
-        $Ordenadas = @($RawList | Sort-Object { [version]$_ } -Descending)
+        if ($Versiones.Count -eq 0) { throw "Sin resultados de API" }
 
         $Resultado = [System.Collections.Generic.List[string]]::new()
-        $Resultado.Add("$($Ordenadas[0]) (Latest - Desarrollo)")
-        if ($Ordenadas.Count -ge 2) {
-            $Resultado.Add("$($Ordenadas[1]) (LTS - Estable)")
+        for ($i = 0; $i -lt $Versiones.Count; $i++) {
+            if ($i -eq 0) { $Resultado.Add("$($Versiones[$i]) (Latest - Desarrollo)") }
+            elseif ($i -eq 1) { $Resultado.Add("$($Versiones[$i]) (LTS - Estable)") }
+            else { $Resultado.Add($Versiones[$i]) }
         }
-        for ($i = 2; $i -lt $Ordenadas.Count; $i++) {
-            $Resultado.Add($Ordenadas[$i])
-        }
+        Write-Ok "Versiones obtenidas via API Chocolatey."
         return $Resultado
 
     } catch {
-        Write-Warn "No se pudo consultar Chocolatey. Usando versiones de referencia."
+        Write-Warn "API Chocolatey no disponible. Usando versiones de referencia."
         return @(
             "2.4.62 (Latest - Desarrollo)",
             "2.4.59 (LTS - Estable)"
@@ -238,35 +285,29 @@ function Obtener-Versiones-Apache-Win {
 function Obtener-Versiones-Nginx-Win {
     Write-Info "Consultando versiones disponibles de Nginx (Windows)..."
 
-    Asegurar-Chocolatey
-
     try {
-        # --limit-output/-r hace que choco devuelva solo "paquete|version" sin mensajes
-        $RawOutput = cmd /c "choco search nginx --all --limit-output 2>nul"
-        $RawList = $RawOutput |
-            Where-Object { $_ -match "^nginx\|\d+\.\d+\.\d+" } |
-            ForEach-Object { ($_ -split "\|")[1] } |
+        # FIX: usar la API REST de Chocolatey (mismo motivo que Apache)
+        $Uri = "https://community.chocolatey.org/api/v2/FindPackagesById()?id='nginx'&`$orderby=Version%20desc&`$top=8"
+        $Resp = Invoke-RestMethod -Uri $Uri -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+
+        $Versiones = @($Resp.entry |
+            ForEach-Object { $_.properties.Version } |
             Where-Object { $_ -match "^\d+\.\d+\.\d+" } |
-            Select-Object -First 6
+            Select-Object -Unique -First 6)
 
-        if (-not $RawList -or @($RawList).Count -eq 0) {
-            throw "Sin resultados de Chocolatey"
-        }
-
-        $Ordenadas = @($RawList | Sort-Object { [version]$_ } -Descending)
+        if ($Versiones.Count -eq 0) { throw "Sin resultados de API" }
 
         $Resultado = [System.Collections.Generic.List[string]]::new()
-        $Resultado.Add("$($Ordenadas[0]) (Latest - Desarrollo)")
-        if ($Ordenadas.Count -ge 2) {
-            $Resultado.Add("$($Ordenadas[1]) (LTS - Estable)")
+        for ($i = 0; $i -lt $Versiones.Count; $i++) {
+            if ($i -eq 0) { $Resultado.Add("$($Versiones[$i]) (Latest - Desarrollo)") }
+            elseif ($i -eq 1) { $Resultado.Add("$($Versiones[$i]) (LTS - Estable)") }
+            else { $Resultado.Add($Versiones[$i]) }
         }
-        for ($i = 2; $i -lt $Ordenadas.Count; $i++) {
-            $Resultado.Add($Ordenadas[$i])
-        }
+        Write-Ok "Versiones obtenidas via API Chocolatey."
         return $Resultado
 
     } catch {
-        Write-Warn "No se pudo consultar Chocolatey. Usando versiones de referencia."
+        Write-Warn "API Chocolatey no disponible. Usando versiones de referencia."
         return @(
             "1.27.2 (Latest - Desarrollo)",
             "1.26.2 (LTS - Estable)"
@@ -274,7 +315,7 @@ function Obtener-Versiones-Nginx-Win {
     }
 }
 
-# Extrae solo el numero de version de una cadena como "2.4.62 (Latest - Desarrollo)"
+# Extrae solo el numero de version de una cadena
 function Extraer-Version {
     param([string]$VersionConEtiqueta)
     return ($VersionConEtiqueta -split " ")[0]
@@ -318,16 +359,15 @@ function Seleccionar-Version {
     }
 }
 
-# ============================================================
+
 # BLOQUE 3: INSTALACION DE SERVIDORES
-# ============================================================
+
 
 function Instalar-IIS {
     param([int]$Puerto)
 
     Write-Info "Instalando IIS en puerto $Puerto..."
 
-    # FIX: Add-WindowsFeature existe en Server; en Win10/11 se usa Enable-WindowsOptionalFeature
     $EsServer = (Get-WmiObject Win32_OperatingSystem).ProductType -ne 1
     if ($EsServer) {
         Install-WindowsFeature -Name Web-Server, Web-Common-Http, Web-Static-Content,
@@ -363,21 +403,17 @@ function Instalar-Apache-Win {
         [int]$Puerto
     )
 
-    # FIX: separar la version real de la etiqueta "(Latest...)"
     $Version = Extraer-Version -VersionConEtiqueta $VersionConEtiqueta
 
     Write-Info "Instalando Apache $Version en puerto $Puerto..."
     Asegurar-Chocolatey
 
-    # FIX: --force fue deprecado; se usa --yes y se captura el error correctamente
     choco install apache-httpd --version="$Version" --yes 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Warn "Version especifica no disponible. Instalando la version mas reciente..."
         choco install apache-httpd --yes 2>$null
     }
 
-    # FIX: buscar httpd.conf dinamicamente con Get-ChildItem en lugar de rutas fijas
-    # Chocolatey puede instalar en AppData, tools, ProgramFiles segun la version
     Write-Info "Buscando httpd.conf en el sistema..."
     $ApacheConf = Get-ChildItem -Path @(
         "C:", "$env:APPDATA", "$env:ProgramFiles", "$env:ProgramW6432"
@@ -396,7 +432,6 @@ function Instalar-Apache-Win {
 
     Configurar-Firewall-Windows -Puerto $Puerto
 
-    # FIX: calcular WebRoot desde la misma base donde esta httpd.conf
     if ($ApacheBase) {
         $WebRoot = Join-Path $ApacheBase "htdocs"
     } else {
@@ -405,8 +440,6 @@ function Instalar-Apache-Win {
     if (-not (Test-Path $WebRoot)) { New-Item -ItemType Directory -Path $WebRoot -Force | Out-Null }
     Crear-Index-HTML-Win -Servicio "Apache" -Version $Version -Puerto $Puerto -WebRoot $WebRoot
 
-    # FIX: Deshabilitar SSL en httpd.conf para evitar conflicto con puerto 443
-    # En Windows Server, IIS ya ocupa el 443 y Apache no puede arrancar si intenta usarlo
     if ($ApacheConf) {
         Write-Info "Deshabilitando SSL en Apache para evitar conflicto con puerto 443..."
         $ConfLines = Get-Content $ApacheConf
@@ -425,7 +458,6 @@ function Instalar-Apache-Win {
     if ($ApacheBase) {
         $ApacheExe = Join-Path $ApacheBase "bin\httpd.exe"
         if (Test-Path $ApacheExe) {
-            # FIX: verificar sintaxis antes de iniciar para detectar errores temprano
             $TestResult = & $ApacheExe -t 2>&1
             if ($TestResult -match "Syntax OK") {
                 & $ApacheExe -k install -n "Apache2.4" 2>$null
@@ -458,8 +490,6 @@ function Instalar-Nginx-Win {
         choco install nginx --yes 2>$null
     }
 
-    # FIX: buscar nginx.conf dinamicamente - choco instala en C:\tools\nginx-X.Y.Z
-    # FIX: rutas corregidas, \t y \n en el string original causaban caracteres ilegales
     Write-Info "Buscando nginx.conf en el sistema..."
     $NginxConfFile = Get-ChildItem -Path @("C:\tools", "C:\nginx", "$env:ProgramFiles") `
         -Filter "nginx.conf" -Recurse -ErrorAction SilentlyContinue |
@@ -467,7 +497,6 @@ function Instalar-Nginx-Win {
 
     if ($NginxConfFile) {
         $NginxConf = $NginxConfFile.FullName
-        # FIX: NginxBase es el directorio raiz de nginx (padre de /conf)
         $NginxBase = Split-Path (Split-Path $NginxConf)
         Write-Ok "nginx.conf encontrado en: $NginxConf"
         Cambiar-Puerto-Nginx-Win -Conf $NginxConf -Puerto $Puerto
@@ -480,11 +509,10 @@ function Instalar-Nginx-Win {
 
     Configurar-Firewall-Windows -Puerto $Puerto
 
-    # FIX: WebRoot desde la base real de nginx
     if ($NginxBase) {
         $WebRoot = Join-Path $NginxBase "html"
     } else {
-        # Buscar el directorio html de nginx instalado por choco en C:\tools
+        # Buscar el directorio html de nginx instalado
         $NginxExeSearch = Get-ChildItem -Path "C:\tools" -Filter "nginx.exe" `
             -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($NginxExeSearch) {
@@ -496,7 +524,6 @@ function Instalar-Nginx-Win {
     if (-not (Test-Path $WebRoot)) { New-Item -ItemType Directory -Path $WebRoot -Force | Out-Null }
     Crear-Index-HTML-Win -Servicio "Nginx" -Version $Version -Puerto $Puerto -WebRoot $WebRoot
 
-    # FIX: buscar nginx.exe en la misma base donde esta nginx.conf
     if ($NginxBase) {
         $NginxExe = Join-Path $NginxBase "nginx.exe"
     } else {
@@ -507,10 +534,10 @@ function Instalar-Nginx-Win {
 
     if ($NginxExe -and (Test-Path $NginxExe)) {
         $WorkDir = Split-Path $NginxExe
-        # FIX: detener instancia anterior si existe
+        #detener instancia anterior si existe
         Get-Process nginx -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 1
-        # FIX: verificar configuracion antes de iniciar
+        #verificar configuracion antes de iniciar
         $TestResult = & $NginxExe -t -p $WorkDir 2>&1
         if ($TestResult -match "successful") {
             Start-Process $NginxExe -WorkingDirectory $WorkDir -WindowStyle Hidden
@@ -526,9 +553,9 @@ function Instalar-Nginx-Win {
     Write-Ok "Nginx $Version instalado en puerto $Puerto."
 }
 
-# ============================================================
+
 # BLOQUE 4: CAMBIO DE PUERTOS
-# ============================================================
+
 
 function Cambiar-Puerto-IIS {
     param([int]$Puerto)
@@ -544,7 +571,6 @@ function Cambiar-Puerto-IIS {
             -Protocol "http" -Port $Puerto -IPAddress "*" -ErrorAction Stop
         Write-Ok "Puerto de IIS cambiado a $Puerto."
     } catch {
-        # FIX: Set-WebBinding requiere parametros en formato correcto
         try {
             Set-WebBinding -Name "Default Web Site" `
                 -BindingInformation "*:80:" `
@@ -561,7 +587,7 @@ function Cambiar-Puerto-Apache-Win {
     param([string]$Conf, [int]$Puerto)
 
     Write-Info "Cambiando puerto en Apache ($Conf) a $Puerto..."
-    # FIX: usar -Encoding UTF8 para evitar corrupcion de archivo
+    #UTF8 para evitar corrupcion de archivo
     (Get-Content $Conf -Encoding UTF8) `
         -replace "Listen \d+", "Listen $Puerto" |
         Set-Content $Conf -Encoding UTF8
@@ -572,16 +598,251 @@ function Cambiar-Puerto-Nginx-Win {
     param([string]$Conf, [int]$Puerto)
 
     Write-Info "Cambiando puerto en Nginx ($Conf) a $Puerto..."
-    # FIX: regex mas preciso para no reemplazar otros numeros en el archivo
-    # FIX: WriteAllText evita BOM que nginx no soporta (PS5 Set-Content UTF8 agrega BOM)
+    #regex mas preciso para no reemplazar otros numeros en el archivo
     $Lineas = (Get-Content $Conf -Encoding UTF8) -replace "listen\s+\d+;", "listen $Puerto;"
     [System.IO.File]::WriteAllText($Conf, ($Lineas -join "`r`n"), [System.Text.UTF8Encoding]::new($false))
     Write-Ok "Puerto de Nginx cambiado a $Puerto."
 }
 
-# ============================================================
+
+# BLOQUE 4B: REASIGNACION DE PUERTOS EN CALIENTE
+
+
+function Reasignar-Puerto-IIS {
+    param([int]$PuertoNuevo)
+
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+
+    # Detectar el puerto actual leyendo todos los bindings del Default Web Site
+    $BindingActual = Get-WebBinding -Name "Default Web Site" -ErrorAction SilentlyContinue |
+        Where-Object { $_.protocol -eq "http" } |
+        Select-Object -First 1
+
+    if (-not $BindingActual) {
+        Write-Err "No se encontro binding HTTP activo en IIS."
+        return $false
+    }
+
+    # El formato de bindingInformation es "*:PUERTO:"
+    $PuertoActual = ($BindingActual.bindingInformation -split ":")[1]
+    Write-Info "Puerto actual de IIS: $PuertoActual -> Nuevo: $PuertoNuevo"
+
+    try {
+        # Eliminar binding viejo y crear el nuevo
+        Remove-WebBinding -Name "Default Web Site" `
+            -BindingInformation "*:${PuertoActual}:" -ErrorAction SilentlyContinue
+        New-WebBinding -Name "Default Web Site" `
+            -Protocol "http" -Port $PuertoNuevo -IPAddress "*" -ErrorAction Stop
+
+        # Actualizar regla de firewall: eliminar la vieja, crear la nueva
+        Remove-NetFirewallRule -DisplayName "HTTP-Custom-$PuertoActual" -ErrorAction SilentlyContinue
+        Configurar-Firewall-Windows -Puerto $PuertoNuevo
+
+        # Actualizar index.html con el nuevo puerto
+        $OSVersion = [System.Environment]::OSVersion.Version.ToString()
+        Crear-Index-HTML-Win -Servicio "IIS" -Version $OSVersion `
+            -Puerto $PuertoNuevo -WebRoot "C:\inetpub\wwwroot"
+
+        # Reiniciar el servicio para aplicar cambios
+        Restart-Service W3SVC -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+
+        Write-Ok "IIS reasignado: puerto $PuertoActual -> $PuertoNuevo"
+        return $true
+    } catch {
+        Write-Err "Error reasignando puerto de IIS: $_"
+        return $false
+    }
+}
+
+function Reasignar-Puerto-Apache-Win {
+    param([int]$PuertoNuevo)
+
+    # Localizar httpd.conf dinamicamente
+    $ApacheConf = Get-ChildItem -Path @(
+        "C:", "$env:APPDATA", "$env:ProgramFiles", "$env:ProgramW6432"
+    ) -Filter "httpd.conf" -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
+
+    if (-not $ApacheConf) {
+        Write-Err "No se encontro httpd.conf. Apache no esta instalado o no es detectable."
+        return $false
+    }
+
+    # Leer el puerto actual desde el archivo de configuracion
+    $LineaListen = Get-Content $ApacheConf -Encoding UTF8 |
+        Where-Object { $_ -match "^\s*Listen\s+\d+" } | Select-Object -First 1
+    $PuertoActual = if ($LineaListen -match "Listen\s+(\d+)") { $Matches[1] } else { "desconocido" }
+    Write-Info "Puerto actual de Apache: $PuertoActual -> Nuevo: $PuertoNuevo"
+
+    try {
+        # Cambiar puerto en httpd.conf
+        Cambiar-Puerto-Apache-Win -Conf $ApacheConf -Puerto $PuertoNuevo
+
+        # Actualizar regla de firewall
+        Remove-NetFirewallRule -DisplayName "HTTP-Custom-$PuertoActual" -ErrorAction SilentlyContinue
+        Configurar-Firewall-Windows -Puerto $PuertoNuevo
+
+        # Actualizar index.html con el nuevo puerto
+        $ApacheBase = Split-Path (Split-Path $ApacheConf)
+        $WebRoot    = Join-Path $ApacheBase "htdocs"
+        # Leer version actual desde el index.html existente si existe
+        $Version = "N/D"
+        $IndexPath = Join-Path $WebRoot "index.html"
+        if (Test-Path $IndexPath) {
+            $HtmlContent = Get-Content $IndexPath -Raw -Encoding UTF8
+            if ($HtmlContent -match '(?<=badge">)[\d.]+') { $Version = $Matches[0] }
+        }
+        Crear-Index-HTML-Win -Servicio "Apache" -Version $Version `
+            -Puerto $PuertoNuevo -WebRoot $WebRoot
+
+        # Verificar config y reiniciar
+        $ApacheExe = Join-Path $ApacheBase "bin\httpd.exe"
+        if (Test-Path $ApacheExe) {
+            $TestResult = & $ApacheExe -t 2>&1
+            if ($TestResult -match "Syntax OK") {
+                Restart-Service "Apache2.4" -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Seconds 3
+                Write-Ok "Apache reasignado: puerto $PuertoActual -> $PuertoNuevo"
+            } else {
+                Write-Err "Error de sintaxis en httpd.conf: $TestResult"
+                return $false
+            }
+        } else {
+            Write-Warn "httpd.exe no encontrado. Reinicia Apache manualmente."
+        }
+        return $true
+    } catch {
+        Write-Err "Error reasignando puerto de Apache: $_"
+        return $false
+    }
+}
+
+function Reasignar-Puerto-Nginx-Win {
+    param([int]$PuertoNuevo)
+
+    # Localizar nginx.conf dinamicamente
+    $NginxConfFile = Get-ChildItem -Path @("C:\tools", "C:\nginx", "$env:ProgramFiles") `
+        -Filter "nginx.conf" -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if (-not $NginxConfFile) {
+        Write-Err "No se encontro nginx.conf. Nginx no esta instalado o no es detectable."
+        return $false
+    }
+
+    $NginxConf = $NginxConfFile.FullName
+    $NginxBase = Split-Path (Split-Path $NginxConf)
+
+    # Leer el puerto actual desde el archivo de configuracion
+    $LineaListen = Get-Content $NginxConf -Encoding UTF8 |
+        Where-Object { $_ -match "^\s*listen\s+\d+;" } | Select-Object -First 1
+    $PuertoActual = if ($LineaListen -match "listen\s+(\d+)") { $Matches[1] } else { "desconocido" }
+    Write-Info "Puerto actual de Nginx: $PuertoActual -> Nuevo: $PuertoNuevo"
+
+    try {
+        # Cambiar puerto en nginx.conf
+        Cambiar-Puerto-Nginx-Win -Conf $NginxConf -Puerto $PuertoNuevo
+
+        # Actualizar regla de firewall
+        Remove-NetFirewallRule -DisplayName "HTTP-Custom-$PuertoActual" -ErrorAction SilentlyContinue
+        Configurar-Firewall-Windows -Puerto $PuertoNuevo
+
+        # Actualizar index.html con el nuevo puerto
+        $WebRoot   = Join-Path $NginxBase "html"
+        $Version   = "N/D"
+        $IndexPath = Join-Path $WebRoot "index.html"
+        if (Test-Path $IndexPath) {
+            $HtmlContent = Get-Content $IndexPath -Raw -Encoding UTF8
+            if ($HtmlContent -match '(?<=badge">)[\d.]+') { $Version = $Matches[0] }
+        }
+        Crear-Index-HTML-Win -Servicio "Nginx" -Version $Version `
+            -Puerto $PuertoNuevo -WebRoot $WebRoot
+
+        # Recargar Nginx con -s reload (no mata conexiones activas)
+        $NginxExe = Join-Path $NginxBase "nginx.exe"
+        if (Test-Path $NginxExe) {
+            $TestResult = & $NginxExe -t -p $NginxBase 2>&1
+            if ($TestResult -match "successful") {
+                & $NginxExe -s reload -p $NginxBase 2>$null
+                Start-Sleep -Seconds 2
+                Write-Ok "Nginx reasignado: puerto $PuertoActual -> $PuertoNuevo"
+            } else {
+                Write-Err "Error de sintaxis en nginx.conf: $TestResult"
+                return $false
+            }
+        } else {
+            Write-Warn "nginx.exe no encontrado. Reinicia Nginx manualmente."
+        }
+        return $true
+    } catch {
+        Write-Err "Error reasignando puerto de Nginx: $_"
+        return $false
+    }
+}
+
+# Funcion principal de reasignacion - detecta el servicio y llama la funcion correcta
+function Reasignar-Puerto {
+    Write-Host "`n==== Reasignar Puerto de Servicio HTTP ====" -ForegroundColor Cyan
+    Write-Host "  1) IIS"
+    Write-Host "  2) Apache"
+    Write-Host "  3) Nginx"
+
+    $Op = Read-Host "Servicio a reasignar [1-3]"
+    if (-not (Validar-Input -Valor $Op -Nombre "opcion")) { return }
+
+    # Solicitar y validar el nuevo puerto
+    # Se usa una version de Validar-Puerto que omite la comprobacion de "en uso"
+    # porque el puerto viejo puede estar ocupado por el mismo servicio que vamos a reasignar
+    while ($true) {
+        $PuertoStr = Read-Host "Nuevo puerto de escucha (ej. 8080, 8888, 9090)"
+        if (-not (Validar-Input -Valor $PuertoStr -Nombre "puerto")) { continue }
+
+        [int]$PuertoNuevo = 0
+        if (-not [int]::TryParse($PuertoStr, [ref]$PuertoNuevo)) {
+            Write-Err "El puerto debe ser un numero entero."
+            continue
+        }
+
+        $PuertosReservados = @(22, 21, 25, 443, 3306, 5432, 53, 67, 68, 110, 143, 3389)
+        if ($PuertoNuevo -lt 1 -or $PuertoNuevo -gt 65535) {
+            Write-Err "Puerto fuera de rango (1-65535)."; continue
+        }
+        if ($PuertosReservados -contains $PuertoNuevo) {
+            Write-Err "Puerto $PuertoNuevo esta reservado."; continue
+        }
+
+        # Verificar que el puerto no este ocupado por OTRO proceso distinto al servicio
+        $EnUso = Get-NetTCPConnection -LocalPort $PuertoNuevo -State Listen `
+            -ErrorAction SilentlyContinue
+        if ($EnUso) {
+            Write-Err "Puerto $PuertoNuevo ya esta en uso por otro proceso."
+            continue
+        }
+
+        Write-Ok "Puerto $PuertoNuevo disponible."
+        break
+    }
+
+    $Ok = $false
+    switch ($Op) {
+        "1" { $Ok = Reasignar-Puerto-IIS    -PuertoNuevo $PuertoNuevo }
+        "2" { $Ok = Reasignar-Puerto-Apache-Win -PuertoNuevo $PuertoNuevo }
+        "3" { $Ok = Reasignar-Puerto-Nginx-Win  -PuertoNuevo $PuertoNuevo }
+        default { Write-Err "Opcion invalida."; return }
+    }
+
+    if ($Ok) {
+        Write-Ok "Reasignacion completada. Verifica con: curl -I http://localhost:$PuertoNuevo"
+        Verificar-Servicio-Win -Servicio $Op -Puerto $PuertoNuevo
+    } else {
+        Write-Err "La reasignacion fallo. Revisa los mensajes anteriores."
+    }
+}
+
+
 # BLOQUE 5: SEGURIDAD DE ENCABEZADOS
-# ============================================================
+
 
 function Configurar-Seguridad-IIS {
     Write-Info "Aplicando seguridad en IIS..."
@@ -658,8 +919,20 @@ function Configurar-Seguridad-Apache-Win {
         Add-Content $Conf "ServerSignature Off" -Encoding UTF8
     }
 
-    # FIX: heredoc (@" "@) no puede tener indentacion en la linea de cierre
-    # FIX: <LimitExcept> debe estar DENTRO de un bloque <Directory>, no suelto al final
+    $ConfLines = Get-Content $Conf -Encoding UTF8
+    $ConfLines = $ConfLines | ForEach-Object {
+        if ($_ -match "^#\s*LoadModule headers_module") {
+            $_ -replace "^#\s*", ""
+        } elseif ($_ -match "^#\s*LoadModule rewrite_module") {
+            $_ -replace "^#\s*", ""
+        } else { $_ }
+    }
+    $ConfLines | Set-Content $Conf -Encoding UTF8
+    Write-Ok "mod_headers y mod_rewrite habilitados."
+
+    # Recargar contenido actualizado para la siguiente verificacion
+    $Contenido = Get-Content $Conf -Encoding UTF8 -Raw
+
     $ApacheBase = Split-Path (Split-Path $Conf)
     $HtdocsPath = (Join-Path $ApacheBase "htdocs") -replace "\\", "/"
     $SecurityBlock = @"
@@ -689,12 +962,10 @@ function Configurar-Seguridad-Nginx-Win {
 
     Write-Info "Aplicando seguridad en Nginx (Windows)..."
 
-    # FIX: el regex anterior usaba grupos de captura mal escapados en PS
     # Se lee el contenido, se modifica y se reescribe completo
     $Contenido = Get-Content $Conf -Encoding UTF8 -Raw
 
-    # FIX: server_tokens va en http{}, los headers y el if van en server{}
-    # El bloque "if" NO esta permitido en http{}, solo en server{} o location{}
+    # El bloque "if" NO esta permitido en http{}, solo en server{} o location{} tarde mucho encontrando esto xd
     $HttpBlock = @"
 
     # Seguridad global
@@ -718,7 +989,6 @@ function Configurar-Seguridad-Nginx-Win {
         # Insertar server_tokens en http{}
         $Contenido = $Contenido -replace "(http\s*\{)", "`$1$HttpBlock"
 
-        # FIX: insertar bloque de seguridad solo en el PRIMER server{} activo
         # Procesamos linea por linea para evitar insertar en server{} comentados
         $Lineas = $Contenido -split "`r?`n"
         $Insertado = $false
@@ -737,9 +1007,9 @@ function Configurar-Seguridad-Nginx-Win {
     Write-Ok "Seguridad de Nginx (Windows) configurada."
 }
 
-# ============================================================
+
 # BLOQUE 6: FIREWALL WINDOWS
-# ============================================================
+
 
 function Configurar-Firewall-Windows {
     param([int]$Puerto)
@@ -765,7 +1035,7 @@ function Configurar-Firewall-Windows {
             $EnUso = Get-NetTCPConnection -LocalPort $P -State Listen `
                 -ErrorAction SilentlyContinue
             if (-not $EnUso) {
-                # FIX: verificar si ya existe la regla de bloqueo antes de crearla
+                # verificar si ya existe la regla de bloqueo antes de crearla
                 $BlockRule = Get-NetFirewallRule -DisplayName "HTTP-Block-$P" `
                     -ErrorAction SilentlyContinue
                 if (-not $BlockRule) {
@@ -782,9 +1052,7 @@ function Configurar-Firewall-Windows {
     Write-Ok "Firewall configurado. Puerto $Puerto abierto."
 }
 
-# ============================================================
 # BLOQUE 7: USUARIO DEDICADO POR SERVICIO
-# ============================================================
 
 function Crear-Usuario-IIS {
     $Usuario = "iis-service"
@@ -792,12 +1060,11 @@ function Crear-Usuario-IIS {
     try {
         $Existe = Get-LocalUser -Name $Usuario -ErrorAction SilentlyContinue
         if (-not $Existe) {
-            # FIX: max 14 chars para net user, con upper+lower+digit+symbol
-            # Formato: Xx!NNNNN@ = exactamente 10 chars seguros
+            # max 14 chars para net user
+            # exactamente 10 chars seguros
             $Rnd      = Get-Random -Minimum 10000 -Maximum 99999
             $PwdPlain = "Aa!${Rnd}@T6"   # 11 chars: cumple complejidad y limite 14
 
-            # /y suprime el prompt interactivo de "Y/N" por longitud
             $NetResult = net user $Usuario "$PwdPlain" /add /y `
                 /comment:"IIS-Tarea6" /passwordchg:no /passwordreq:yes 2>&1
 
@@ -852,9 +1119,9 @@ function Crear-Usuario-IIS {
     }
 }
 
-# ============================================================
+
 # BLOQUE 8: PAGINA INDEX PERSONALIZADA
-# ============================================================
+
 
 function Crear-Index-HTML-Win {
     param(
@@ -868,8 +1135,7 @@ function Crear-Index-HTML-Win {
         New-Item -ItemType Directory -Path $WebRoot -Force | Out-Null
     }
 
-    # FIX: heredoc con variables PS - usar $() para interpolar correctamente
-    # Las llaves de CSS no requieren escape en PS heredoc
+
     $HTML = @"
 <!DOCTYPE html>
 <html lang="es">
@@ -906,9 +1172,9 @@ function Crear-Index-HTML-Win {
     Write-Ok "Pagina index.html creada en $WebRoot."
 }
 
-# ============================================================
+
 # BLOQUE 9: VERIFICACION FINAL
-# ============================================================
+
 
 function Verificar-Servicio-Win {
     param(
@@ -919,7 +1185,6 @@ function Verificar-Servicio-Win {
     Write-Info "Verificando $Servicio en puerto $Puerto..."
     Start-Sleep -Seconds 3
 
-    # FIX: Get-NetTCPConnection es mas rapido y confiable que Test-NetConnection
     $Escuchando = Get-NetTCPConnection -LocalPort $Puerto -State Listen `
         -ErrorAction SilentlyContinue
 
@@ -927,7 +1192,7 @@ function Verificar-Servicio-Win {
         Write-Ok "Servicio escuchando en puerto $Puerto."
         Write-Info "Encabezados HTTP:"
         try {
-            # FIX: -Headers para mostrar encabezados; capturar sin lanzar excepcion en 4xx
+            # Headers para mostrar encabezados
             $Response = Invoke-WebRequest -Uri "http://localhost:$Puerto" `
                 -Method Head -UseBasicParsing -ErrorAction Stop
             $Response.Headers.GetEnumerator() | ForEach-Object {
@@ -942,9 +1207,9 @@ function Verificar-Servicio-Win {
     }
 }
 
-# ============================================================
+
 # BLOQUE 10: PRUEBAS CURL AUTOMATIZADAS
-# ============================================================
+
 
 function Pruebas-Curl-Win {
     param(
@@ -1044,7 +1309,9 @@ function Pruebas-Curl-Win {
     } catch {
         # Una excepcion aqui significa que fue rechazado (403 o 405), que es lo correcto
         $Code = $_.Exception.Response.StatusCode.Value__
-        if ($Code -eq 405 -or $Code -eq 403) {
+        # IIS devuelve 404 (Request Filtering), Apache/Nginx devuelven 403 o 405
+        # Los tres codigos indican bloqueo exitoso del metodo
+        if ($Code -eq 405 -or $Code -eq 403 -or $Code -eq 404) {
             Write-Host "  PASS - TRACE bloqueado (HTTP $Code)" -ForegroundColor Green
             $Pasadas++
         } else {
@@ -1056,9 +1323,12 @@ function Pruebas-Curl-Win {
     # TEST 7: Puertos reservados rechazados
     Write-Host "[TEST 7] Puertos reservados deben ser rechazados..." -ForegroundColor Yellow
     $TodosBloqueados = $true
-    foreach ($P in @(22, 21, 3306, 443, 3389)) {
-        $R = Validar-Puerto -Puerto $P 2>&1
-        if ($R -match "reservado") {
+    $PuertosReservados = @(22, 21, 3306, 443, 3389)
+    foreach ($P in $PuertosReservados) {
+        # Validar-Puerto usa Write-Host (stream de informacion, no pipeline)
+        # Por eso capturamos el resultado booleano directo en lugar de parsear texto
+        $Resultado = Validar-Puerto -Puerto $P
+        if ($Resultado -eq $false) {
             Write-Host "  Puerto $P rechazado correctamente" -ForegroundColor Green
         } else {
             Write-Host "  Puerto $P NO fue rechazado" -ForegroundColor Red

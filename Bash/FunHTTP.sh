@@ -555,7 +555,8 @@ crear_index_html() {
     local VERSION=$2
     local PUERTO=$3
     local WEBROOT=$4
-
+    VERSION=$(echo "$VERSION" | grep -oP '^\d+(\.\d+)+')
+    VERSION="${VERSION:-N/A}"
     mkdir -p "$WEBROOT"
 
     cat > "${WEBROOT}/index.html" <<EOF
